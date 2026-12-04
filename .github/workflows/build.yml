@@ -24,9 +24,8 @@ concurrency:
 
 env:
   CTX: tdesktop/Telegram/build/docker/centos_env
-  # Тяжёлые стадии собираем по отдельности, чтобы прогресс сохранялся в кэш.
-  # Если первый запуск упрётся в лимит 6 часов — просто перезапусти, продолжит с кэша.
-  STAGES: ffmpeg qt webrtc tde2e tdesktop_rust
+  # Все кэш-скоупы Docker-слоёв (base + стадии из матрицы + final)
+  SCOPES: base qt webrtc heif jxl avif tdesktop_rust tde2e boost breakpad openal final
 
 jobs:
   check:
@@ -55,53 +54,73 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
-  libs:
-    name: Библиотеки (Docker-образ)
+  # Общая база (система + патчи) — собирается один раз, чтобы все параллельные
+  # задачи получили одинаковые слои и кэш не дублировался.
+  base:
+    name: Базовый образ
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 355
+    timeout-minutes: 120
     steps:
-      - name: Исходники tdesktop
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: telegramdesktop/tdesktop
           ref: ${{ needs.check.outputs.tag }}
           path: tdesktop
-
       - name: Генерация Dockerfile (Release, без LTO)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
-          cd "$CTX"
-          DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile
-          mv /tmp/Dockerfile Dockerfile
-
-      - name: Освободить место
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
-
+          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
       - uses: crazy-max/ghaction-github-runtime@v3
       - uses: docker/setup-buildx-action@v3
-
-      - name: Сборка стадий
+      - name: Сборка base
         run: |
-          FROM=""
-          for s in $STAGES final; do FROM="$FROM --cache-from type=gha,scope=arm64-$s"; done
-          for s in $STAGES; do
-            echo "::group::Стадия $s"
-            docker buildx build "$CTX" --target "$s" $FROM \
-              --cache-to "type=gha,scope=arm64-$s,mode=max,ignore-error=true"
-            echo "::endgroup::"
-          done
-          echo "::group::Итоговый образ"
-          docker buildx build "$CTX" $FROM \
-            --cache-to "type=gha,scope=arm64-final,mode=max,ignore-error=true"
-          echo "::endgroup::"
+          docker buildx build "$CTX" --target patches \
+            --cache-from type=gha,scope=arm64-base \
+            --cache-to "type=gha,scope=arm64-base,mode=max,ignore-error=true"
 
-  app:
-    name: Сборка Telegram
-    needs: [check, libs]
+  # Тяжёлые стадии — параллельно, каждая на своём раннере.
+  stages:
+    name: Стадия ${{ matrix.stage }}
+    needs: [check, base]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [qt, webrtc, heif, jxl, avif, tdesktop_rust, tde2e, boost, breakpad, openal]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: ${{ needs.check.outputs.tag }}
+          path: tdesktop
+      - name: Генерация Dockerfile
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
+          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
+      - name: Освободить место
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Сборка ${{ matrix.stage }}
+        env:
+          STAGE: ${{ matrix.stage }}
+        run: |
+          docker buildx build "$CTX" --target "$STAGE" \
+            --cache-from type=gha,scope=arm64-base \
+            --cache-from "type=gha,scope=arm64-$STAGE" \
+            --cache-to "type=gha,scope=arm64-$STAGE,mode=max,ignore-error=true"
+
+  # Итоговый образ из готовых стадий + компиляция Telegram с ccache.
+  app:
+    name: Сборка Telegram
+    needs: [check, stages]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
     steps:
       - name: Исходники tdesktop (с сабмодулями)
         uses: actions/checkout@v4
@@ -114,9 +133,7 @@ jobs:
       - name: Генерация Dockerfile
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
-          cd "$CTX"
-          DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile
-          mv /tmp/Dockerfile Dockerfile
+          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
 
       - name: Освободить место
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
@@ -124,11 +141,19 @@ jobs:
       - uses: crazy-max/ghaction-github-runtime@v3
       - uses: docker/setup-buildx-action@v3
 
-      - name: Образ из кэша
+      - name: Итоговый образ
         run: |
           FROM=""
-          for s in $STAGES final; do FROM="$FROM --cache-from type=gha,scope=arm64-$s"; done
-          docker buildx build "$CTX" $FROM --load -t tdesktop:centos_env
+          for s in $SCOPES; do FROM="$FROM --cache-from type=gha,scope=arm64-$s"; done
+          docker buildx build "$CTX" $FROM --load -t tdesktop:centos_env \
+            --cache-to "type=gha,scope=arm64-final,mode=max,ignore-error=true"
+
+      - name: Восстановить ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-arm64-${{ github.run_id }}
+          restore-keys: ccache-arm64-
 
       - name: Компиляция
         working-directory: tdesktop
@@ -140,17 +165,31 @@ jobs:
             echo "::error::Не заданы секреты TG_API_ID / TG_API_HASH (Settings → Secrets → Actions)"
             exit 1
           fi
+          mkdir -p "$CCACHE_DIR"
           docker run --rm -u "$(id -u)" \
             -v "$PWD:/usr/src/tdesktop" \
+            -v "$CCACHE_DIR:/var/cache/ccache" \
+            -e CCACHE_DIR=/var/cache/ccache \
+            -e CCACHE_MAXSIZE=3G \
+            -e CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime \
             tdesktop:centos_env \
-            /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            env -u CCACHE_DISABLE bash -c 'ccache -z; /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh "$@"; r=$?; ccache -s; exit $r' _ \
             -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D CMAKE_C_FLAGS=-fpch-preprocess \
+            -D CMAKE_CXX_FLAGS=-fpch-preprocess \
             -D TDESKTOP_API_ID="$API_ID" \
             -D TDESKTOP_API_HASH="$API_HASH" \
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON \
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
           test -f out/Release/Telegram
           file out/Release/Telegram
+
+      - name: Сохранить ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-arm64-${{ github.run_id }}
 
       - name: Упаковка и релиз
         env:

@@ -1,0 +1,165 @@
+name: Telegram Desktop arm64
+
+on:
+  schedule:
+    # Каждый день в 03:17 UTC: проверяем, вышла ли новая версия
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег tdesktop, например v7.5.1 (пусто = последний релиз)'
+        required: false
+        default: ''
+      force:
+        description: 'Пересобрать, даже если такой релиз уже есть'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tg-arm64-build
+  cancel-in-progress: false
+
+env:
+  CTX: tdesktop/Telegram/build/docker/centos_env
+  # Тяжёлые стадии собираем по отдельности, чтобы прогресс сохранялся в кэш.
+  # Если первый запуск упрётся в лимит 6 часов — просто перезапусти, продолжит с кэша.
+  STAGES: ffmpeg qt webrtc tde2e tdesktop_rust
+
+jobs:
+  check:
+    name: Проверка версии
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          TAG="$IN_TAG"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api repos/telegramdesktop/tdesktop/releases/latest --jq .tag_name)
+          fi
+          echo "Upstream: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$IN_FORCE" != "true" ] && gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Версия $TAG уже собрана, пропускаю."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  libs:
+    name: Библиотеки (Docker-образ)
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - name: Исходники tdesktop
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: ${{ needs.check.outputs.tag }}
+          path: tdesktop
+
+      - name: Генерация Dockerfile (Release, без LTO)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
+          cd "$CTX"
+          DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile
+          mv /tmp/Dockerfile Dockerfile
+
+      - name: Освободить место
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Сборка стадий
+        run: |
+          FROM=""
+          for s in $STAGES final; do FROM="$FROM --cache-from type=gha,scope=arm64-$s"; done
+          for s in $STAGES; do
+            echo "::group::Стадия $s"
+            docker buildx build "$CTX" --target "$s" $FROM \
+              --cache-to "type=gha,scope=arm64-$s,mode=max,ignore-error=true"
+            echo "::endgroup::"
+          done
+          echo "::group::Итоговый образ"
+          docker buildx build "$CTX" $FROM \
+            --cache-to "type=gha,scope=arm64-final,mode=max,ignore-error=true"
+          echo "::endgroup::"
+
+  app:
+    name: Сборка Telegram
+    needs: [check, libs]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    steps:
+      - name: Исходники tdesktop (с сабмодулями)
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: ${{ needs.check.outputs.tag }}
+          path: tdesktop
+          submodules: recursive
+
+      - name: Генерация Dockerfile
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
+          cd "$CTX"
+          DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile
+          mv /tmp/Dockerfile Dockerfile
+
+      - name: Освободить место
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Образ из кэша
+        run: |
+          FROM=""
+          for s in $STAGES final; do FROM="$FROM --cache-from type=gha,scope=arm64-$s"; done
+          docker buildx build "$CTX" $FROM --load -t tdesktop:centos_env
+
+      - name: Компиляция
+        working-directory: tdesktop
+        env:
+          API_ID: ${{ secrets.TG_API_ID }}
+          API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Не заданы секреты TG_API_ID / TG_API_HASH (Settings → Secrets → Actions)"
+            exit 1
+          fi
+          docker run --rm -u "$(id -u)" \
+            -v "$PWD:/usr/src/tdesktop" \
+            tdesktop:centos_env \
+            /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D TDESKTOP_API_ID="$API_ID" \
+            -D TDESKTOP_API_HASH="$API_HASH" \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          test -f out/Release/Telegram
+          file out/Release/Telegram
+
+      - name: Упаковка и релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          NAME="telegram-${TAG}-linux-arm64.tar.xz"
+          tar -cJf "$NAME" -C tdesktop/out/Release Telegram
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$NAME" -R "$GITHUB_REPOSITORY" \
+            --title "Telegram Desktop $TAG (arm64)" \
+            --notes "Сборка upstream-тега $TAG под Linux aarch64."

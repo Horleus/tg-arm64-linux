@@ -17,7 +17,7 @@ AUTH=()
 [ -n "$TOKEN" ] && AUTH=(-H "Authorization: Bearer $TOKEN")
 
 api=$(curl -fsSL --max-time 15 "${AUTH[@]}" "https://api.github.com/repos/$REPO/releases/latest") || {
-  echo "Не удалось связаться с GitHub" >&2; exit 2; }
+  echo "Не удалось получить последний релиз (нет интернета или релизов ещё нет)" >&2; exit 2; }
 tag=$(grep -m1 '"tag_name"' <<<"$api" | cut -d'"' -f4)
 cur=$(cat "$DEST/VERSION" 2>/dev/null || echo "нет")
 [ -n "$tag" ] || { echo "В репозитории ещё нет релизов" >&2; exit 2; }

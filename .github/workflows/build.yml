@@ -68,12 +68,14 @@ jobs:
           repository: telegramdesktop/tdesktop
           ref: ${{ needs.check.outputs.tag }}
           path: tdesktop
+      - name: Наши скрипты
+        uses: actions/checkout@v4
+        with:
+          path: self
       - name: Генерация Dockerfile (Release, без LTO)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
-          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
-          # Rocky 8 aarch64: devel-пакеты иногда опережают базовые, берём совместимые версии
-          sed -i "s/^dnf -y install cmake/dnf -y install --nobest cmake/" Dockerfile && grep -q -- "--nobest cmake" Dockerfile
+          self/ci/gen-dockerfile.sh "$CTX"
       - uses: crazy-max/ghaction-github-runtime@v3
       - uses: docker/setup-buildx-action@v3
       - name: Сборка base
@@ -98,12 +100,14 @@ jobs:
           repository: telegramdesktop/tdesktop
           ref: ${{ needs.check.outputs.tag }}
           path: tdesktop
+      - name: Наши скрипты
+        uses: actions/checkout@v4
+        with:
+          path: self
       - name: Генерация Dockerfile
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
-          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
-          # Rocky 8 aarch64: devel-пакеты иногда опережают базовые, берём совместимые версии
-          sed -i "s/^dnf -y install cmake/dnf -y install --nobest cmake/" Dockerfile && grep -q -- "--nobest cmake" Dockerfile
+          self/ci/gen-dockerfile.sh "$CTX"
       - name: Освободить место
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
       - uses: crazy-max/ghaction-github-runtime@v3
@@ -134,12 +138,14 @@ jobs:
           path: tdesktop
           submodules: recursive
 
+      - name: Наши скрипты
+        uses: actions/checkout@v4
+        with:
+          path: self
       - name: Генерация Dockerfile
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-jinja2
-          cd "$CTX" && DEBUG= LTO= python3 gen_dockerfile.py > /tmp/Dockerfile && mv /tmp/Dockerfile Dockerfile
-          # Rocky 8 aarch64: devel-пакеты иногда опережают базовые, берём совместимые версии
-          sed -i "s/^dnf -y install cmake/dnf -y install --nobest cmake/" Dockerfile && grep -q -- "--nobest cmake" Dockerfile
+          self/ci/gen-dockerfile.sh "$CTX"
 
       - name: Освободить место
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true

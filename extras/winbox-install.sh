@@ -98,15 +98,23 @@ cat > /usr/local/bin/winbox <<'EOF'
 # Запуск WinBox через Box64 + Wine x86_64
 export DISPLAY=${DISPLAY:-:0} WINEDEBUG=-all BOX64_LOG=0
 export WINESERVER=/usr/local/bin/wineserver-x64
+# Кэш переведённого x86-кода на диске: повторные запуски быстрее (новые версии Box64)
+export BOX64_DYNACACHE=1
+# Только производительные ядра (на S23 Ultra это 3–7), если система позволяет
+TS=""
+taskset -c 3-7 true 2>/dev/null && TS="taskset -c 3-7"
 mkdir -p "$HOME/.wine"
 if ! pgrep -f wine-x64/bin/wineserver >/dev/null; then
-  setsid wineserver-x64 -p 60 </dev/null >/dev/null 2>&1 &
+  # -p без числа: сервер живёт до перезапуска рабочего стола
+  setsid $TS wineserver-x64 -p </dev/null >/dev/null 2>&1 &
   sleep 3
 fi
-exec box64 /opt/wine-x64/bin/wine /opt/winbox/winbox64.exe "$@" </dev/null
+exec $TS box64 /opt/wine-x64/bin/wine /opt/winbox/winbox64.exe "$@" </dev/null
 EOF
 chmod +x /usr/local/bin/wineserver-x64 /usr/local/bin/winbox
-ok "/usr/local/bin/winbox"
+# Перезапустить старый wineserver, чтобы применились новые настройки
+pkill -f wine-x64/bin/wineserver 2>/dev/null || true
+ok "/usr/local/bin/winbox (постоянный wineserver, кэш Box64, быстрые ядра)"
 
 step "Пункт меню"
 ICON=/opt/winbox/winbox.png

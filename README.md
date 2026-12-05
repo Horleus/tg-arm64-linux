@@ -78,3 +78,14 @@ tg-update
 | `tg-update.sh` | Установка и обновление на телефоне |
 | `telegram-launcher.sh` | Обёртка запуска с проверкой обновлений |
 | `telegram.png` | Иконка для ярлыка в меню |
+
+## Дополнительно: WinBox (MikroTik)
+
+Скрипт `extras/winbox-install.sh` ставит WinBox 3.43 в тот же Debian через
+Box64 + Wine x86_64 и добавляет пункт **Меню → Интернет → WinBox**:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Horleus/tg-arm64-linux/main/extras/winbox-install.sh | bash
+```
+
+Повторный запуск безопасен: уже установленное пропускается.
